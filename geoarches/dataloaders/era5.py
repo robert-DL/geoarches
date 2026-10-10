@@ -24,6 +24,7 @@ from .era5_constants import (
     surface_variables_short,
 )
 
+
 def _accept_all_filenames(_: str) -> bool:
     return True
 
@@ -31,8 +32,10 @@ def _accept_all_filenames(_: str) -> bool:
 def _accept_no_filenames(_: str) -> bool:
     return False
 
+
 def _all_2021(x: str) -> bool:
-    return (any([str(y) in x for y in range(1978,2022)]))
+    return any([str(y) in x for y in range(1978, 2022)])
+
 
 def _is_last_train(x: str) -> bool:
     return "2018" in x
@@ -73,6 +76,7 @@ def _is_aimip_train(x: str) -> bool:
 def _is_aimip_trainval(x: str) -> bool:
     return any(str(y) in x for y in range(1979, 2016))
 
+
 def _is_aimip_val(x: str) -> bool:
     return "2013" in x or "2014" in x or "2015" in x
 
@@ -84,11 +88,14 @@ def _is_aimip_rollout_full(x: str) -> bool:
 def _is_aimip_rollout_z00(x: str) -> bool:
     return any(str(y) in x for y in range(1978, 2025)) and ("0h" in x)
 
+
 def _is_aimip_rollout(x: str) -> bool:
     return any(str(y) in x for y in range(1978, 2025))
 
+
 def _is_aimip_rollout_z0012(x: str) -> bool:
     return any(str(y) in x for y in range(1978, 2025)) and ("0h" in x or "12h" in x)
+
 
 # Named functions (rather than lambdas) so that Dataset instances holding a
 # reference to one of these as `self.filename_filter` remain picklable, which
@@ -207,10 +214,10 @@ domain_time_info = {
         timedelta=24,
     ),
     "aimip_trainval_24": DomainTimeInfo(
-            start_time="1978-09-30T00:00:00",
-            end_time="2024-12-31T18:00:00",
-            timedelta=24,
-        ),
+        start_time="1978-09-30T00:00:00",
+        end_time="2024-12-31T18:00:00",
+        timedelta=24,
+    ),
     "aimip_rollout_z00": DomainTimeInfo(
         start_time="1978-09-30T00:00:00",
         end_time="2024-12-31T00:00:00",
@@ -232,10 +239,16 @@ default_dimension_indexers = {
 
 
 def compute_timestamp_bounds(
-    domain: str, multistep: int = 0, lead_time_hours: int = 0, load_prev=False
+    domain: str,
+    multistep: int = 0,
+    lead_time_hours: int = 0,
+    load_prev=False,
+    target_lead_hours: int | None = None,
 ):
     if domain not in domain_time_info:
         raise ValueError(f"Domain {domain} not found in domain_timestamp_bounds.")
+    if target_lead_hours is None:
+        target_lead_hours = lead_time_hours
 
     time_info = domain_time_info[domain]
     start_time = np.datetime64(time_info.start_time)
@@ -244,7 +257,7 @@ def compute_timestamp_bounds(
     # if allow_overflow, adjust start and end times.
     if time_info.allow_overflow:
         start_time -= int(load_prev) * np.timedelta64(lead_time_hours, "h")
-        end_time += multistep * np.timedelta64(lead_time_hours, "h")
+        end_time += multistep * np.timedelta64(target_lead_hours, "h")
 
     # end_time is excluded by default so we need to add a small extra
     end_time += np.timedelta64(1, "s")
@@ -275,7 +288,6 @@ def get_headline_level_variable_indices(
     """Mapping for main level variables."""
     out = get_level_variable_indices(pressure_levels, level_variables)
     return {k: v for k, v in out.items() if k in ("Z500", "T850", "Q700", "U850", "V850")}
-
 
 
 class Era5Dataset(XarrayDataset):
@@ -382,31 +394,31 @@ class Era5Dataset(XarrayDataset):
         ]
         self.id2pt = dict(enumerate(self.timestamps))
 
-
     def apply_log_transform(self, tdict: TensorDict):
-        if self.log_variables is None: return tdict
+        if self.log_variables is None:
+            return tdict
         else:
             for k, v in tdict.items():
                 mask = self.log_variables_mask[k]
                 if tdict[k].shape[0] != len(mask):
-                    tdict[k][:, mask] = torch.log(v[:, mask] + 1.e-5)
+                    tdict[k][:, mask] = torch.log(v[:, mask] + 1.0e-5)
                 else:
-                    tdict[k][mask] = torch.log(v[mask] + 1.e-5)
+                    tdict[k][mask] = torch.log(v[mask] + 1.0e-5)
 
             return tdict
 
     def invert_log_transform(self, tdict):
-        if self.log_variables is None: return tdict
+        if self.log_variables is None:
+            return tdict
         else:
             for k, v in tdict.items():
                 mask = self.log_variables_mask[k]
                 if tdict[k].shape[0] != len(mask):
-                    tdict[k][:, mask] = torch.exp(v[:, mask]) - 1.e-5
+                    tdict[k][:, mask] = torch.exp(v[:, mask]) - 1.0e-5
                 else:
-                    tdict[k][mask] = torch.exp(v[mask]) - 1.e-5
+                    tdict[k][mask] = torch.exp(v[mask]) - 1.0e-5
 
             return tdict
-        
 
     def convert_to_tensordict(self, xr_dataset, debug: bool = False):
         """
@@ -554,6 +566,7 @@ class Era5Forecast(Era5Dataset):
         forcing_vars: List[str] | None = None,
         dimension_indexers: Dict[str, Any] = default_dimension_indexers,
         lead_time_hours: int = 24,
+        target_lead_hours: int | None = None,
         multistep: int = 1,
         load_prev: bool = True,
         load_clim: bool = False,
@@ -562,7 +575,7 @@ class Era5Forecast(Era5Dataset):
         interpolate_input: nan_util.NanInterpolationMethod | None = None,
         interpolate_target: nan_util.NanInterpolationMethod | None = None,
         set_timestamp_bounds: bool = True,
-        log_variables: list | None = None
+        log_variables: list | None = None,
     ):
         """
         Args:
@@ -576,7 +589,12 @@ class Era5Forecast(Era5Dataset):
             filename_filter: To filter files within `path` based on filename. If set, does not use `domain` param.
                 If None, filters files based on `domain`.
             lead_time_hours: Time difference between current state and previous and future states.
-            multistep: Number of future states to load. By default, loads next state only (current time + lead_time_hours).
+            target_lead_hours: Time difference between current state and next_state (and stride
+                between future_states). Decouples the target lead from prev_state, which stays at
+                current time - lead_time_hours, e.g. prev at -24h but target at +72h for direct
+                multi-day prediction. Defaults to lead_time_hours. Emitted as batch["lead_time_hours"],
+                since that key is read downstream as "time from state to next_state".
+            multistep: Number of future states to load. By default, loads next state only (current time + target_lead_hours).
             load_prev: Whether to load state at previous timestamp (current time - lead_time_hours).
             load_clim: Whether to load climatology.
             timedelta_hours: Time difference (hours) between 2 consecutive timestamps. If not expecified,
@@ -594,6 +612,9 @@ class Era5Forecast(Era5Dataset):
             set_timestamp_bounds: Whether to set timestamp bounds based on domain.
         """
         self.lead_time_hours = lead_time_hours
+        self.target_lead_hours = (
+            lead_time_hours if target_lead_hours is None else target_lead_hours
+        )
         self.multistep = multistep
         self.load_prev = load_prev
         self.load_clim = load_clim
@@ -610,7 +631,7 @@ class Era5Forecast(Era5Dataset):
             set_timestamp_bounds=False,
             warning_on_nan=warning_on_nan,
             interpolate_nans=None,  # uses interpolate_input and interpolate_target
-            log_variables=log_variables
+            log_variables=log_variables,
         )
 
         self.forcings_ds = None
@@ -638,7 +659,11 @@ class Era5Forecast(Era5Dataset):
             )
         if set_timestamp_bounds:
             start_time, end_time, tdelta = compute_timestamp_bounds(
-                domain, self.multistep, self.lead_time_hours, self.load_prev
+                domain,
+                self.multistep,
+                self.lead_time_hours,
+                self.load_prev,
+                target_lead_hours=self.target_lead_hours,
             )
 
             self.set_timestamp_bounds(start_time, end_time)
@@ -693,10 +718,10 @@ class Era5Forecast(Era5Dataset):
 
     def select_from_nptime(self, nptime, shift_back=True):
         """
-        
+
         Overwrites the netcdf dataset method to account for the shift happening
-        in the getitem method, that actually spits out a positively shifted 
-        date as x_init and the requested nptime becomes prev_state. This behaviour 
+        in the getitem method, that actually spits out a positively shifted
+        date as x_init and the requested nptime becomes prev_state. This behaviour
         can be turned off by setting shift_back to False
 
         """
@@ -707,12 +732,14 @@ class Era5Forecast(Era5Dataset):
         if shift_back:
             idx -= self.load_prev * self.lead_time_hours // self.timedelta
 
-        return self[idx] 
-    
+        return self[idx]
+
     def __len__(self):
         # Take into account previous and/or future timestamps loaded for one example.
-        offset = self.multistep + self.load_prev
-        return super().__len__() - offset * self.lead_time_hours // self.timedelta
+        offset_hours = (
+            self.load_prev * self.lead_time_hours + self.multistep * self.target_lead_hours
+        )
+        return super().__len__() - offset_hours // self.timedelta
 
     def __getitem__(self, i, normalize=True):
         out = {}
@@ -737,10 +764,10 @@ class Era5Forecast(Era5Dataset):
             interpolate_nans=self.interpolate_input,
         )
 
-        out["lead_time_hours"] = torch.tensor(self.lead_time_hours).int()
+        out["lead_time_hours"] = torch.tensor(self.target_lead_hours).int()
 
         # next obsi. has function of
-        T = self.lead_time_hours  # multistep
+        T = self.target_lead_hours  # multistep
 
         if self.multistep > 0:
             out["next_state"] = super().__getitem__(
@@ -809,7 +836,7 @@ class Era5Forecast(Era5Dataset):
                 str(t.astype("datetime64[M]")): i for i, t in enumerate(timestamp_values)
             }
 
-        next_timestamp = timestamp + np.timedelta64(self.lead_time_hours, "h")
+        next_timestamp = timestamp + np.timedelta64(self.target_lead_hours, "h")
         first_day_of_month = next_timestamp.astype("datetime64[M]")
         if str(first_day_of_month) not in self.forcings_ds.timestamp_to_idx:
             raise ValueError(
@@ -826,7 +853,7 @@ class Era5Forecast(Era5Dataset):
         future_forcings = []
         for k in range(1, self.multistep + 1):
             future_forcings.append(
-                self.load_forcings(timestamp + np.timedelta64(k * self.lead_time_hours, "h"))
+                self.load_forcings(timestamp + np.timedelta64(k * self.target_lead_hours, "h"))
             )
         future_forcings = torch.stack(future_forcings, dim=0)
         return future_forcings
@@ -879,6 +906,6 @@ class Era5Forecast(Era5Dataset):
                 end_time = np.datetime64("2019-01-01T00:00:00")
 
                 delta_start = int(self.load_prev) * self.lead_time_hours * np.timedelta64(1, "h")
-                delta_end = self.multistep * self.lead_time_hours * np.timedelta64(1, "h")
+                delta_end = self.multistep * self.target_lead_hours * np.timedelta64(1, "h")
 
                 super().set_timestamp_bounds(start_time - delta_start, end_time + delta_end)

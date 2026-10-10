@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import numpy as np
 
 from geoarches.dataloaders import era5, nan_util
@@ -15,6 +18,7 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
         domain="train",
         filename_filter=None,
         lead_time_hours=24,
+        target_lead_hours=None,
         pred_path: str | None = None,
         load_prev=False,
         load_hard_neg=False,
@@ -36,6 +40,10 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
             If None, filters files based on `domain`.
         lead_time_hours: Time difference between current state and previous and
         future states.
+        target_lead_hours: Time difference between current state and next_state
+        (see Era5Forecast). Defaults to lead_time_hours. For direct multi-day
+        prediction, e.g. 72 with lead_time_hours=24 keeps prev_state at -24h and
+        targets +72h; pred_path must then hold the matching "step03" store.
         pred_path: Single filepath or directory holding model prediction files
         to also load.
         load_prev: Whether to load state at previous timestamp (current time -
@@ -50,14 +58,40 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
         that pred_path's files are valid at (e.g. 1 for a "step01"/1-step-ahead
         prediction store). Used to look up pred_ds at the same valid time as
         next_state, which is what pred_state is meant to be compared against.
-            Defaults to 1.
+            Defaults to target_lead_hours // lead_time_hours (1 if unset).
         """
-        self.forecast_lag = 1 if forecast_lag is None else forecast_lag
+        if target_lead_hours is None:
+            target_lead_hours = lead_time_hours
+        if target_lead_hours % lead_time_hours:
+            raise ValueError(
+                f"target_lead_hours ({target_lead_hours}) must be a multiple of "
+                f"lead_time_hours ({lead_time_hours})."
+            )
+        self.forecast_lag = (
+            target_lead_hours // lead_time_hours if forecast_lag is None else forecast_lag
+        )
+        # The residual target is next_state - pred_state, so both must be valid at
+        # the same time. Stores are indexed by valid time, so a mismatched store
+        # (e.g. step01 with a +72h target) would load silently but be wrong.
+        if self.forecast_lag * lead_time_hours != target_lead_hours:
+            raise ValueError(
+                f"forecast_lag ({self.forecast_lag}) * lead_time_hours ({lead_time_hours}) "
+                f"!= target_lead_hours ({target_lead_hours}): pred_state would not be "
+                "valid at the same time as next_state."
+            )
+        if pred_path is not None:
+            step_match = re.fullmatch(r"step(\d+)", Path(pred_path).name)
+            if step_match and int(step_match.group(1)) != self.forecast_lag:
+                raise ValueError(
+                    f"pred_path {pred_path} holds step{step_match.group(1)} predictions "
+                    f"but forecast_lag is {self.forecast_lag}."
+                )
         super().__init__(
             stats_cfg=stats_cfg,
             path=path,
             domain=domain,
             lead_time_hours=lead_time_hours,
+            target_lead_hours=target_lead_hours,
             filename_filter=filename_filter,
             load_prev=load_prev,
             variables=variables,
@@ -98,8 +132,7 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
             # time for a "step01" store) -- the same valid time as next_state,
             # which pred_state is meant to be compared against.
             pred_timestamp = (
-                out["timestamp"].int().item()
-                + self.forecast_lag * self.lead_time_hours * 3600
+                out["timestamp"].int().item() + self.forecast_lag * self.lead_time_hours * 3600
             )
             nptime = np.datetime64(pred_timestamp, "s")
             pred_state = self.pred_ds.select_from_nptime(nptime)
