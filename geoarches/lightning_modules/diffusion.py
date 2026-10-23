@@ -1,4 +1,3 @@
-import importlib
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -9,15 +8,53 @@ import torch
 import torch.nn as nn
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from hydra.utils import instantiate
+from tensordict import TensorDict
 from tqdm import tqdm
 
-import geoarches.stats as geoarches_stats
 from geoarches.backbones import dit
 from geoarches.dataloaders import zarr
 from geoarches.lightning_modules import BaseLightningModule
+from geoarches.utils.batch_utils import advance_batch
 from geoarches.utils.tensordict_utils import tensordict_apply, tensordict_cat
 
-from geoarches.utils.batch_utils import advance_batch
+
+def create_var_masks(variables_to_mask, dataset_vars, levels):
+    """Builds 0/1 masks that switch off the generative correction for some variables.
+
+    Args:
+        variables_to_mask: {"surface": [var, ...], "level": [var, ...] or {var: [level, ...]}}.
+            A level variable given by name only, or as {var: all}, is masked at all levels.
+        dataset_vars: {"surface": [...], "level": [...]}, the dataset's variable order.
+        levels: the dataset's pressure levels.
+
+    Returns:
+        TensorDict with "surface" (n_surface, 1, 1, 1) and "level" (n_level, n_levels, 1, 1),
+        shaped like the state scaler, 0 where masked and 1 elsewhere.
+    """
+    masked_surface = list(variables_to_mask.get("surface") or [])
+    masked_level = variables_to_mask.get("level") or {}
+    if not hasattr(masked_level, "items"):
+        masked_level = {var: "all" for var in masked_level}
+    masked_level = {
+        var: list(levels) if lvls in (None, "all") else list(lvls)
+        for var, lvls in masked_level.items()
+    }
+
+    unknown = [v for v in masked_surface if v not in dataset_vars["surface"]] + [
+        v for v in masked_level if v not in dataset_vars["level"]
+    ]
+    unknown_levels = [
+        (v, lvl) for v, lvls in masked_level.items() for lvl in lvls if lvl not in levels
+    ]
+    if unknown or unknown_levels:
+        raise ValueError(f"mask_variables: unknown variables {unknown} or levels {unknown_levels}")
+
+    surface = torch.tensor([v not in masked_surface for v in dataset_vars["surface"]]).float()
+    level = torch.tensor(
+        [[lvl not in masked_level.get(v, []) for lvl in levels] for v in dataset_vars["level"]]
+    ).float()
+    return TensorDict(surface=surface[:, None, None, None], level=level[:, :, None, None])
+
 
 class DiffusionModule(BaseLightningModule):
     """
@@ -53,6 +90,7 @@ class DiffusionModule(BaseLightningModule):
         noise_scheduler=None,
         inference_scheduler=None,
         use_masked_loss=True,
+        mask_variables: None | dict = None,
         **kwargs,
     ):
         """
@@ -70,6 +108,15 @@ class DiffusionModule(BaseLightningModule):
         stats = instantiate(stats_cfg.module)
         self.variables = stats.variables
         self.levels = stats.levels
+
+        # Variables the generative model does not correct (their residual is 0, so
+        # they come out as pred_state). Not a buffer, so checkpoints stay compatible.
+        self.mask_variables = mask_variables
+        self.var_mask = (
+            create_var_masks(mask_variables, self.variables, self.levels)
+            if mask_variables
+            else None
+        )
 
         self.det_model = None
         if load_deterministic_model:
@@ -164,6 +211,11 @@ class DiffusionModule(BaseLightningModule):
         x = self.backbone(x, cond_emb)
         out = self.embedder.decode(x)  # we get tdict
 
+        if self.var_mask is not None and self.prediction_type == "sample":
+            # The clean residual of masked variables is 0 (see training_step), so
+            # sampling drives them to exactly 0 instead of to an untrained output.
+            out = tensordict_apply(torch.mul, out, self.var_mask.to(self.device))
+
         if is_sampling and self.prediction_type == "sample":
             sigmas = timesteps / self.noise_scheduler.config.num_train_timesteps
             sigmas = sigmas[:, None, None, None, None]  # shape (bs,)
@@ -219,6 +271,12 @@ class DiffusionModule(BaseLightningModule):
         if self.state_normalization:
             next_state = tensordict_apply(torch.mul, next_state, self.state_scaler.to(self.device))
 
+        if self.var_mask is not None:
+            # Masked variables are not corrected: their target residual is 0. This
+            # also keeps their true residuals out of the noisy model input, which
+            # would be unavailable at inference.
+            next_state = tensordict_apply(torch.mul, next_state, self.var_mask.to(self.device))
+
         # weighting scheme: logit normal
         if self.sd3_timestep_sampling:
             u = torch.normal(mean=0, std=1, size=(bs,), device="cpu").sigmoid()
@@ -270,9 +328,14 @@ class DiffusionModule(BaseLightningModule):
             snr_weights = snr_weights.to(self.device)[:, None, None, None, None]
             loss_coeffs = loss_coeffs.apply(lambda x: x * snr_weights)
 
-        # Mask loss where gt is NaN.
+        # Mask loss where gt is NaN
         mask = tensordict_apply(lambda g: ~torch.isnan(g), gt)
         gt = tensordict_apply(lambda g: torch.nan_to_num(g, nan=0.0), gt)
+
+        # Apply variable mask: no loss on variables the model does not correct.
+        if self.var_mask is not None:
+            loss_coeffs = tensordict_apply(torch.mul, loss_coeffs, self.var_mask.to(self.device))
+
         if self.use_masked_loss:
             pred = pred * mask
             weighted_error = (pred - gt).abs().pow(self.pow).mul(loss_coeffs)
@@ -291,6 +354,7 @@ class DiffusionModule(BaseLightningModule):
         num_steps=None,
         disable_tqdm=False,
         scale_input_noise=None,
+        s_churn=None,
         **kwargs,
     ):
         """
@@ -302,7 +366,7 @@ class DiffusionModule(BaseLightningModule):
         scheduler.set_timesteps(num_steps)
 
         # get args to scheduler
-        scheduler_kwargs = dict(s_churn=self.cfg.inference.s_churn)
+        scheduler_kwargs = dict(s_churn=s_churn or self.cfg.inference.s_churn)
         scheduler_kwargs.update(kwargs)
 
         generator = torch.Generator(device=self.device)
@@ -364,6 +428,11 @@ class DiffusionModule(BaseLightningModule):
                 torch.div, final_state, self.state_scaler.to(self.device)
             )
 
+        if self.var_mask is not None:
+            # Exactly 0 already for prediction_type="sample" (see forward), but
+            # not for other prediction types.
+            final_state = tensordict_apply(torch.mul, final_state, self.var_mask.to(self.device))
+
         if self.learn_residual == "default":
             # tensordict_apply, not TensorDict's own "+" -- see the comment on
             # the sigmas branch above for why raw TensorDict arithmetic is unsafe here.
@@ -402,7 +471,6 @@ class DiffusionModule(BaseLightningModule):
         preds_future = []
         loop_batch = {k: v for k, v in batch.items()}
 
-
         # self.trainer raises (rather than returning None) when unattached, so
         # check the underlying _trainer attribute directly.
         if self._trainer is None:
@@ -423,12 +491,12 @@ class DiffusionModule(BaseLightningModule):
             seed_i = member + 1000 * i + batch_nb * 10**6
             sample = self.sample(loop_batch, seed=seed_i, disable_tqdm=True, **kwargs)
             preds_future.append(sample)
-                
+
             advance_batch(loop_batch, sample, dataset=ds, nan_mask=loop_batch["nan_mask"])
-            
+
         if return_format == "list":
             return preds_future
-        
+
         preds_future = torch.stack(preds_future, dim=1)
 
         return preds_future
