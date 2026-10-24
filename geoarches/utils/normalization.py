@@ -1,4 +1,3 @@
-import importlib
 from pathlib import Path
 from typing import Dict, List
 
@@ -6,7 +5,6 @@ import torch
 import xarray as xr
 from tensordict.tensordict import TensorDict
 
-import geoarches.stats as geoarches_stats
 from geoarches.dataloaders.era5_constants import (
     arches_default_level_variables,
     arches_default_pressure_levels,
@@ -15,7 +13,7 @@ from geoarches.dataloaders.era5_constants import (
 from geoarches.metrics.metric_base import compute_lat_weights, compute_lat_weights_weatherbench
 
 # Stats path
-#geoarches_stats_path = importlib.resources.files(geoarches_stats)
+# geoarches_stats_path = importlib.resources.files(geoarches_stats)
 
 # Default loss weights used for ArchesWeather
 default_var_weights = {
@@ -125,11 +123,14 @@ class NormalizationStatistics:
 
         return self.mean, self.std
 
-    def load_timedelta_stats(self):
+    def load_timedelta_stats(self, statistic="diff_std"):
         """
         Loads the standard deviation of the difference between successive states.
         Depending on self.residual_stats_path, it loads either the delta stats of the model predictions
         or the delta stats of the training data (e.g., ERA5).
+
+        statistic: "diff_std" (default) or, for residual stats, "std", the standard
+            deviation of the residual (pred - era5) itself.
         """
 
         path = (
@@ -138,11 +139,11 @@ class NormalizationStatistics:
 
         with xr.open_dataset(path) as stats_ds:
             surface_stds = torch.from_numpy(
-                stats_ds[self.variables["surface"]].sel(statistic="diff_std").to_array().to_numpy()
+                stats_ds[self.variables["surface"]].sel(statistic=statistic).to_array().to_numpy()
             )[..., None, None, None].float()
             level_stds = torch.from_numpy(
                 stats_ds[self.variables["level"]]
-                .sel(statistic="diff_std")
+                .sel(statistic=statistic)
                 .sel(level=self.levels)
                 .to_array()
                 .to_numpy()
@@ -151,7 +152,10 @@ class NormalizationStatistics:
             return surface_stds, level_stds
 
     def compute_state_scaler(
-        self, state_normalization="delta", downweight_vertical_velocity=False
+        self,
+        state_normalization="delta",
+        downweight_vertical_velocity=False,
+        residual_statistic="diff_std",
     ):
         """
         Computes the delta scalers for normalizing the model predictions based on the specified
@@ -165,6 +169,11 @@ class NormalizationStatistics:
         downweight_vertical_velocity : bool
             Whether to downweight the vertical velocity variable in the level variables.
             This is useful when the vertical velocity is not as important as other variables.
+        residual_statistic : str
+            For 'pred' normalization, which residual statistic to scale by: 'diff_std' (the
+            std of the residual's day-to-day change, the historical default) or 'std' (the
+            std of the residual itself, which gives the learned residual unit variance).
+            'delta' normalization learns next_state - state, for which 'diff_std' is right.
         Returns
         -------
         delta_scaler : TensorDict
@@ -185,8 +194,15 @@ class NormalizationStatistics:
                 f"Invalid state_normalization: {state_normalization}. Must be 'delta' or 'pred'."
             )
 
+        if residual_statistic not in ("diff_std", "std"):
+            raise ValueError(f"Invalid residual_statistic: {residual_statistic}.")
+        if state_normalization == "delta" and residual_statistic != "diff_std":
+            raise ValueError(
+                "'delta' normalization learns state deltas and needs residual_statistic='diff_std'."
+            )
+
         # Load delta stats
-        delta_surface_stds, delta_level_stds = self.load_timedelta_stats()
+        delta_surface_stds, delta_level_stds = self.load_timedelta_stats(residual_statistic)
 
         # Get standard deviation for as we scale with state data std
         if self.std is not None:

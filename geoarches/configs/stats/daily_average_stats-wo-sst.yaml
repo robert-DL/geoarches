@@ -36,3 +36,5 @@ compute_loss_coeffs_args:
 compute_state_scaler_args:
   state_normalization: ${module.compute_state_scaler_args.state_normalization}
   downweight_vertical_velocity: ${module.compute_state_scaler_args.downweight_vertical_velocity}
+  # diff_std unless the module config sets it (keeps older runs unchanged).
+  residual_statistic: ${oc.select:module.compute_state_scaler_args.residual_statistic,diff_std}
