@@ -149,7 +149,7 @@ class DiffusionModule(BaseLightningModule):
             self.time_embedders = nn.ModuleDict(
                 {time: dit.TimestepEmbedder(cond_dim) for time in cond_times}
             )
-        # Noise level.
+        # Noise level
         self.timestep_embedder = dit.TimestepEmbedder(cond_dim)
 
         self.noise_scheduler = noise_scheduler or FlowMatchEulerDiscreteScheduler(
@@ -157,10 +157,15 @@ class DiffusionModule(BaseLightningModule):
         )
 
         self.inference_scheduler = inference_scheduler or deepcopy(self.noise_scheduler)
-
-        self.loss_coeffs = stats.compute_loss_coeffs(**stats_cfg.compute_loss_coeffs_args)
         self.state_scaler = stats.compute_state_scaler(**stats_cfg.compute_state_scaler_args)
+        self.loss_coeffs = stats.compute_loss_coeffs(**stats_cfg.compute_loss_coeffs_args)
+        if stats_cfg.compute_loss_coeffs_args.get("normalize_zero_skill", False):
+            f = stats.compute_zero_skill_scaler(
+                self.state_scaler, stats_cfg.compute_loss_coeffs_args.loss_weight_per_variable
+            )
+            self.loss_coeffs = tensordict_apply(torch.mul, self.loss_coeffs, f)
         self.state_normalization = stats_cfg.compute_state_scaler_args.state_normalization
+        # self.target_mean = stats.get_target_mean()
 
         # set up metrics
         self.val_metrics = nn.ModuleList(
@@ -344,7 +349,6 @@ class DiffusionModule(BaseLightningModule):
         else:
             weighted_error = (pred - gt).abs().pow(self.pow).mul(loss_coeffs).mean()
             loss = sum(weighted_error.values())
-
         return loss
 
     def sample(

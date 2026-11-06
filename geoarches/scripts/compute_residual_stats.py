@@ -56,6 +56,8 @@ import dask
 import numpy as np
 import xarray as xr
 
+from geoarches.metrics.metric_base import compute_lat_weights_weatherbench
+
 DIM_RENAME = {"valid_time": "time", "pressure_level": "level"}
 REDUCE_DIMS = ("time", "latitude", "longitude")
 
@@ -81,14 +83,17 @@ def _load_era5_year(era5_dir: Path, year: int, variables: list[str], levels) -> 
     return ds
 
 
-def _new_accumulator(has_level: bool, n_levels: int) -> dict:
+def _new_accumulator(has_level: bool, n_levels: int, n_lat) -> dict:
     shape = (n_levels,) if has_level else ()
+    lonsum_shape = (n_levels, n_lat) if has_level else (n_lat,)
     return dict(
         sum=np.zeros(shape, dtype=np.float64),
         sumsq=np.zeros(shape, dtype=np.float64),
+        lonsumsq=np.zeros(lonsum_shape, dtype=np.float64),
         dsum=np.zeros(shape, dtype=np.float64),
         dsumsq=np.zeros(shape, dtype=np.float64),
         n=np.zeros(shape, dtype=np.float64),
+        nlat=np.zeros(lonsum_shape, dtype=np.float64),
         dn=np.zeros(shape, dtype=np.float64),
         has_level=has_level,
     )
@@ -144,9 +149,10 @@ def main():
         surface_vars = [v for v in sample.data_vars if "level" not in sample[v].dims]
         level_vars = [v for v in sample.data_vars if "level" in sample[v].dims]
         levels = sample["level"].values
+        lats = sample["latitude"].values
 
-    accum = {v: _new_accumulator(False, len(levels)) for v in surface_vars}
-    accum.update({v: _new_accumulator(True, len(levels)) for v in level_vars})
+    accum = {v: _new_accumulator(False, len(levels), len(lats)) for v in surface_vars}
+    accum.update({v: _new_accumulator(True, len(levels), len(lats)) for v in level_vars})
 
     dask.config.set(scheduler="threads", num_workers=args.n_threads)
     all_vars = surface_vars + level_vars
@@ -180,6 +186,8 @@ def main():
                         residual.notnull().sum(dim=REDUCE_DIMS),
                         residual.sum(dim=REDUCE_DIMS, skipna=True),
                         (residual**2).sum(dim=REDUCE_DIMS, skipna=True),
+                        (xr.ones_like(residual).sum(dim=("time", "longitude"))),
+                        (residual.fillna(0) ** 2).sum(dim=("time", "longitude")),
                         diff.notnull().sum(dim=REDUCE_DIMS),
                         diff.sum(dim=REDUCE_DIMS, skipna=True),
                         (diff**2).sum(dim=REDUCE_DIMS, skipna=True),
@@ -188,31 +196,36 @@ def main():
                 (results,) = dask.compute(lazy)
 
                 for var in all_vars:
-                    n, s, s2, dn, ds_, ds2 = results[var]
+                    n, s, s2, nl, ls2, dn, ds_, ds2 = results[var]
                     a = accum[var]
                     a["n"] += n.values.astype(np.float64)
                     a["sum"] += s.values
                     a["sumsq"] += s2.values
+                    a["lonsumsq"] += ls2.values
+                    a["nlat"] += nl.values
                     a["dn"] += dn.values.astype(np.float64)
                     a["dsum"] += ds_.values
                     a["dsumsq"] += ds2.values
+
         print(f"  {year} done in {time.time() - t0:.1f}s", flush=True)
 
     data_vars = {}
+    weights = compute_lat_weights_weatherbench(len(lats))[:, 0].numpy()
     for var, a in accum.items():
         mean = a["sum"] / a["n"]
         std = np.sqrt(np.clip(a["sumsq"] / a["n"] - mean**2, 0, None))
         dmean = a["dsum"] / a["dn"]
         diff_std = np.sqrt(np.clip(a["dsumsq"] / a["dn"] - dmean**2, 0, None))
-
-        stat = np.stack([mean, std, diff_std], axis=0).astype(np.float32)
-        dims = ("statistic", "level") if a["has_level"] else ("statistic",)
+        wms = np.average(a["lonsumsq"] / a["nlat"], weights=weights, axis=-1)
+        stat = np.stack((mean, std, diff_std, wms)).astype(np.float32)
+        dims = ("statistic", "level") if a["has_level"] else ("statistic")
         data_vars[var] = (dims, stat)
 
     out_ds = xr.Dataset(
         data_vars,
-        coords={"statistic": ["mean", "std", "diff_std"], "level": levels},
+        coords={"statistic": ["mean", "std", "diff_std", "wms"], "level": levels},
     )
+
     args.out_file.parent.mkdir(parents=True, exist_ok=True)
     out_ds.to_netcdf(args.out_file)
     print(f"Wrote {args.out_file}")

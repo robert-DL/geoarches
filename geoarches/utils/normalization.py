@@ -85,10 +85,17 @@ class NormalizationStatistics:
         self.levels = list(levels) if levels else None
 
         self.mean = None
+        self.residual_mean = None
         self.std = None
         self.diff_std = None
         self.loss_coeffs = None
         self.state_scaler = None
+
+    def compute_vertical_coeffs(self):
+        pressure_levels = torch.tensor(self.levels).float()
+        vertical_coeffs = (pressure_levels / pressure_levels.mean()).reshape(-1, 1, 1)
+
+        return vertical_coeffs
 
     def load_normalization_stats(self):
         """
@@ -123,6 +130,23 @@ class NormalizationStatistics:
 
         return self.mean, self.std
 
+    def load_residual_wms(self, statistic="wms"):
+        assert self.residual_stats_path is not None
+
+        with xr.open_dataset(self.residual_stats_path) as stats_ds:
+            surface_wms = torch.from_numpy(
+                stats_ds[self.variables["surface"]].sel(statistic=statistic).to_array().to_numpy()
+            )[..., None, None, None].float()
+            level_wms = torch.from_numpy(
+                stats_ds[self.variables["level"]]
+                .sel(statistic=statistic)
+                .sel(level=self.levels)
+                .to_array()
+                .to_numpy()
+            )[..., None, None].float()
+
+        return surface_wms, level_wms
+
     def load_timedelta_stats(self, statistic="diff_std"):
         """
         Loads the standard deviation of the difference between successive states.
@@ -151,6 +175,27 @@ class NormalizationStatistics:
 
             return surface_stds, level_stds
 
+    def compute_zero_skill_scaler(self, state_scaler, loss_weight_per_variable):
+        # Physical units
+        wms_s, wms_l = self.load_residual_wms()
+
+        # Get stats to normalize wms
+        _, data_std = (
+            (self.mean, self.std) if self.std is not None else self.load_normalization_stats()
+        )
+
+        # Normalize wms
+        e_s = wms_s * (state_scaler["surface"] / data_std["surface"]) ** 2
+        e_l = wms_l * (state_scaler["level"] / data_std["level"]) ** 2
+
+        e_l = (e_l * self.compute_vertical_coeffs()).mean(dim=1, keepdim=True)
+
+        w_s = torch.tensor(loss_weight_per_variable["surface"]).reshape(-1, 1, 1, 1)
+        w_l = torch.tensor(loss_weight_per_variable["level"]).reshape(-1, 1, 1, 1)
+        C = ((w_s * e_s).sum() + (w_l * e_l).sum()) / (w_s.sum() + w_l.sum())
+
+        return TensorDict(surface=C / e_s, level=C / e_l)
+
     def compute_state_scaler(
         self,
         state_normalization="delta",
@@ -174,6 +219,15 @@ class NormalizationStatistics:
             std of the residual's day-to-day change, the historical default) or 'std' (the
             std of the residual itself, which gives the learned residual unit variance).
             'delta' normalization learns next_state - state, for which 'diff_std' is right.
+        normalize_zero_skill: bool
+            Used for the training of ArchesWeatherGen
+            For false (default) nothing changes compared to ArchesWeatherGen default config.
+            If true, the squared mean of the target residual is used, counterbalancing
+            the fact that due to latitude weighting, variables with higher error
+            over the tropics (precipitation, humidity) are getting more signal
+            than variables where the higher error lies in the extratropical
+            regions (e.g. z500 with higher error over the midlatitudes but lower
+            weight due to the latitude-weighting)
         Returns
         -------
         delta_scaler : TensorDict
@@ -242,6 +296,7 @@ class NormalizationStatistics:
         loss_weight_per_variable: Dict[str, List[float]] = default_var_weights,
         latitude: int = 121,
         use_weatherbench_lat_coeffs: bool = False,
+        **kwargs,
     ):
         """Computes loss coefficients per variable, level, and latitude.
 
@@ -262,8 +317,7 @@ class NormalizationStatistics:
 
         area_weights = compute_weights_fn(latitude)
 
-        pressure_levels = torch.tensor(self.levels).float()
-        vertical_coeffs = (pressure_levels / pressure_levels.mean()).reshape(-1, 1, 1)
+        vertical_coeffs = self.compute_vertical_coeffs()
 
         n_surface_vars = len(self.variables["surface"])
         n_level_vars = len(self.variables["level"])
