@@ -164,6 +164,13 @@ def main():
         with xr.open_dataset(pred_path, chunks="auto") as pred_ds:
             with _load_era5_year(args.era5_dir, year, all_vars, levels) as era5_ds:
                 era5_ds = era5_ds.sel(time=pred_ds["time"])
+                # Different grids would silently align on the few shared latitudes.
+                for dim in ("latitude", "longitude"):
+                    if not np.array_equal(pred_ds[dim].values, era5_ds[dim].values):
+                        raise SystemExit(
+                            f"{dim} of {pred_path} ({pred_ds.sizes[dim]}) does not match "
+                            f"{args.era5_dir} ({era5_ds.sizes[dim]}): wrong era5_dir for this grid?"
+                        )
 
                 # Build every variable's lazy reductions up front so the final
                 # dask.compute() call below reads each pred/era5 chunk from

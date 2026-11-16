@@ -357,6 +357,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "Optional comma-separated calendar years to encode. Example: --years 1990,2002,2014"
         ),
     )
+    parser.add_argument(
+        "--domain",
+        default="aimip_trainval_24",
+        type=str,
+        help=(
+            "Dataset domain, which selects the input files. The default only covers "
+            "1979-2015; use aimip_rollout (same bounds, files 1978-2024) for later years."
+        ),
+    )
     return parser
 
 
@@ -427,7 +436,7 @@ def _encode_worker(rank: int, world_size: int, args) -> None:
         print(f"Devices  : {world_size}")
 
     # ── Instantiate full dataset (unfiltered) to discover all years ───────────
-    ds = instantiate(cfg.dataloader.dataset, cfg.stats, domain="aimip_trainval_24")
+    ds = instantiate(cfg.dataloader.dataset, cfg.stats, domain=args.domain)
     inferred_tdelta = _infer_timedelta_hours_from_timestamps(ds)
     if inferred_tdelta is not None and getattr(ds, "timedelta", None) != inferred_tdelta:
         if rank == 0:
