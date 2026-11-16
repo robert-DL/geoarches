@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Dict, List
 
@@ -58,6 +59,8 @@ class NormalizationStatistics:
         residual_stats_path : str, optional
             The path to the statistics file containing the standard deviation of the difference between predicted
             successive states. If None, the normalization of training data (e.g. ERA5) file will be used.
+            May contain a "{step}" field (e.g. ".../awm_step{step:02d}_residual_stats.nc") to hold the
+            stats of several prediction steps; methods that read it then need `step`.
         """
         if variables is None:
             variables = {
@@ -74,9 +77,7 @@ class NormalizationStatistics:
             raise ValueError(f"Normalization file {self.norm_file_path} does not exist.")
 
         self.residual_stats_path = residual_stats_path
-        if self.residual_stats_path is not None:
-            if not Path(self.residual_stats_path).is_absolute():
-                self.residual_stats_path = self.residual_stats_path
+        if self.residual_stats_path is not None and not self.has_residual_stats_template:
             if not Path(self.residual_stats_path).exists():
                 raise ValueError(f"Residual stats file {self.residual_stats_path} does not exist.")
 
@@ -90,6 +91,37 @@ class NormalizationStatistics:
         self.diff_std = None
         self.loss_coeffs = None
         self.state_scaler = None
+
+    @property
+    def has_residual_stats_template(self) -> bool:
+        return self.residual_stats_path is not None and "{step" in self.residual_stats_path
+
+    def residual_stats_file(self, step: int | None = None) -> str:
+        """Residual stats file of prediction step `step` (lead / lead_time_hours).
+
+        With a "{step}" template, step is required. With a plain path, step is only
+        checked against a "stepNN" in the file name, so that e.g. step05 targets are
+        never scaled with step01 stats.
+        """
+        if self.residual_stats_path is None:
+            raise ValueError("No residual_stats_path configured.")
+        if self.has_residual_stats_template:
+            if step is None:
+                raise ValueError(
+                    f"residual_stats_path {self.residual_stats_path} is a template: pass step."
+                )
+            path = self.residual_stats_path.format(step=step)
+            if not Path(path).exists():
+                raise ValueError(f"Residual stats file {path} (step {step}) does not exist.")
+            return path
+        if step is not None:
+            match = re.search(r"step(\d+)", Path(self.residual_stats_path).name)
+            if match is None or int(match.group(1)) != step:
+                raise ValueError(
+                    f"Asked for step {step} residual stats, but {self.residual_stats_path} is not a "
+                    "stepNN file of that step. Use a '{step:02d}' template for per-variable leads."
+                )
+        return self.residual_stats_path
 
     def compute_vertical_coeffs(self):
         pressure_levels = torch.tensor(self.levels).float()
@@ -130,10 +162,8 @@ class NormalizationStatistics:
 
         return self.mean, self.std
 
-    def load_residual_wms(self, statistic="wms"):
-        assert self.residual_stats_path is not None
-
-        with xr.open_dataset(self.residual_stats_path) as stats_ds:
+    def load_residual_wms(self, statistic="wms", step: int | None = None):
+        with xr.open_dataset(self.residual_stats_file(step)) as stats_ds:
             surface_wms = torch.from_numpy(
                 stats_ds[self.variables["surface"]].sel(statistic=statistic).to_array().to_numpy()
             )[..., None, None, None].float()
@@ -147,7 +177,7 @@ class NormalizationStatistics:
 
         return surface_wms, level_wms
 
-    def load_timedelta_stats(self, statistic="diff_std"):
+    def load_timedelta_stats(self, statistic="diff_std", step: int | None = None):
         """
         Loads the standard deviation of the difference between successive states.
         Depending on self.residual_stats_path, it loads either the delta stats of the model predictions
@@ -155,11 +185,11 @@ class NormalizationStatistics:
 
         statistic: "diff_std" (default) or, for residual stats, "std", the standard
             deviation of the residual (pred - era5) itself.
+        step: prediction step of the residual stats, see residual_stats_file().
         """
 
-        path = (
-            self.residual_stats_path or self.norm_file_path
-        )  # Default to norm file if no delta path provided
+        # Default to norm file if no delta path provided
+        path = self.residual_stats_file(step) if self.residual_stats_path else self.norm_file_path
 
         with xr.open_dataset(path) as stats_ds:
             surface_stds = torch.from_numpy(
@@ -175,9 +205,11 @@ class NormalizationStatistics:
 
             return surface_stds, level_stds
 
-    def compute_zero_skill_scaler(self, state_scaler, loss_weight_per_variable):
+    def compute_zero_skill_scaler(self, state_scaler, loss_weight_per_variable, wms=None):
+        """wms: optional (surface, level) residual wms, e.g. gathered per variable from
+        the stats of different steps. Defaults to load_residual_wms()."""
         # Physical units
-        wms_s, wms_l = self.load_residual_wms()
+        wms_s, wms_l = self.load_residual_wms() if wms is None else wms
 
         # Get stats to normalize wms
         _, data_std = (
@@ -201,6 +233,7 @@ class NormalizationStatistics:
         state_normalization="delta",
         downweight_vertical_velocity=False,
         residual_statistic="diff_std",
+        step: int | None = None,
     ):
         """
         Computes the delta scalers for normalizing the model predictions based on the specified
@@ -219,6 +252,9 @@ class NormalizationStatistics:
             std of the residual's day-to-day change, the historical default) or 'std' (the
             std of the residual itself, which gives the learned residual unit variance).
             'delta' normalization learns next_state - state, for which 'diff_std' is right.
+        step : int, optional
+            Prediction step whose residual stats to use (needed if residual_stats_path is a
+            "{step}" template), see residual_stats_file().
         normalize_zero_skill: bool
             Used for the training of ArchesWeatherGen
             For false (default) nothing changes compared to ArchesWeatherGen default config.
@@ -256,7 +292,7 @@ class NormalizationStatistics:
             )
 
         # Load delta stats
-        delta_surface_stds, delta_level_stds = self.load_timedelta_stats(residual_statistic)
+        delta_surface_stds, delta_level_stds = self.load_timedelta_stats(residual_statistic, step)
 
         # Get standard deviation for as we scale with state data std
         if self.std is not None:
