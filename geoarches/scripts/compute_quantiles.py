@@ -97,7 +97,11 @@ if __name__ == "__main__":
 
     with xr.open_dataset(files[0]) as sample:
         var_levels = {
-            var: list(sample[var]["pressure_level" if "pressure_level" in sample[var].dims else "level"].values)
+            var: list(
+                sample[var][
+                    "pressure_level" if "pressure_level" in sample[var].dims else "level"
+                ].values
+            )
             if var in sample and any(d in sample[var].dims for d in ("pressure_level", "level"))
             else None
             for var in vars_to_process
