@@ -123,7 +123,7 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
         # deltapred_path = geoarches_stats_path / "stats/deltapred24_aw-s_stats.pt"
         # deltapred_stats = torch.load(deltapred_path, weights_only=True)
 
-    def __getitem__(self, i, normalize=True, load_hard_neg=True):
+    def __getitem__(self, i, normalize=True):
         out = super().__getitem__(i)
 
         if hasattr(self, "pred_ds"):
@@ -139,7 +139,7 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
             # pred_ds holds predictions in physical units (pred_ds itself is built
             # with log_variables=None, see __init__), but self.normalize() uses stats
             # computed on log-transformed values for log_variables (e.g. total
-            # precipitation, olr) -- same as "state"/"next_state", which go through
+            # precipitation, olr); same as "state"/"next_state", which go through
             # apply_log_transform() inside convert_to_tensordict() before normalize()
             # is ever called on them. Apply the same log transform here first so
             # pred_state lands in the same normalized space as state/next_state
@@ -149,15 +149,6 @@ class Era5ForecastWithPrediction(era5.Era5Forecast):
             # Interpolate Nans after normalize (ie. if filling with zeros).
             out["pred_state"] = nan_util.post_norm_interpolate_nans(
                 normalized_pred_state, self.interpolate_input
-            )
-
-        if self.load_hard_neg and load_hard_neg:
-            rb = 2 * np.random.randint(2) - 1
-            ri = np.random.randint(1, 9) * rb  # check effets de bords
-            if i + ri < 0 or i + ri >= len(self):
-                ri = -ri
-            out["neg_next_state"] = self.__getitem__(
-                i + ri, normalize=normalize, load_hard_neg=False
             )
 
         return out

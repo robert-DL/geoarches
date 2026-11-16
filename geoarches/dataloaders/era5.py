@@ -400,10 +400,7 @@ class Era5Dataset(XarrayDataset):
         else:
             for k, v in tdict.items():
                 mask = self.log_variables_mask[k]
-                if tdict[k].shape[0] != len(mask):
-                    tdict[k][:, mask] = torch.log(v[:, mask] + 1.0e-5)
-                else:
-                    tdict[k][mask] = torch.log(v[mask] + 1.0e-5)
+                tdict[k][..., mask, :, :, :] = torch.log(v[..., mask, :, :, :] + 1.0e-5)
 
             return tdict
 
@@ -413,10 +410,7 @@ class Era5Dataset(XarrayDataset):
         else:
             for k, v in tdict.items():
                 mask = self.log_variables_mask[k]
-                if tdict[k].shape[0] != len(mask):
-                    tdict[k][:, mask] = torch.exp(v[:, mask]) - 1.0e-5
-                else:
-                    tdict[k][mask] = torch.exp(v[mask]) - 1.0e-5
+                tdict[k][..., mask, :, :, :] = torch.exp(v[..., mask, :, :, :]) - 1.0e-5
 
             return tdict
 
@@ -427,12 +421,12 @@ class Era5Dataset(XarrayDataset):
 
         tdict = super().convert_to_tensordict(xr_dataset, debug=debug)
 
-        tdict = self.apply_log_transform(tdict)
-        # we don't do operations on xr datasets since it takes more time than on tensors
-
         # unsqueeze surface (important)
         if "surface" in tdict and (len(tdict["surface"].shape) < len(tdict["level"].shape)):
             tdict["surface"] = tdict["surface"].unsqueeze(-3)
+
+        tdict = self.apply_log_transform(tdict)
+        # we don't do operations on xr datasets since it takes more time than on tensors
 
         # do we need to flip lats ?
         if self.coords["latitude"][0] < self.coords["latitude"][-1]:

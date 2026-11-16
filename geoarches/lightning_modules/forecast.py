@@ -1,20 +1,17 @@
-import importlib
-import importlib.resources
 from pathlib import Path
 
 import diffusers
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.nn.functional import relu
 import torch.utils.checkpoint as gradient_checkpoint
 from hydra.utils import instantiate
+from torch.nn.functional import relu
 
 from geoarches.backbones import dit
 from geoarches.dataloaders import zarr
 from geoarches.utils.tensordict_utils import check_pred_has_no_nans, tensordict_apply
 
-from .. import stats as geoarches_stats
 from .base_module import BaseLightningModule
 
 
@@ -94,16 +91,12 @@ class ForecastModule(BaseLightningModule):
 
         if self.apply_relu:
             if "level" in self.apply_relu.keys():
-                mask = self.apply_relu["level"].bool
-                out["level"][:, mask] = relu(
-                    torch.clone(out["level"][:, mask])
-                )
+                mask = self.apply_relu["level"].bool()
+                out["level"][:, mask] = relu(torch.clone(out["level"][:, mask]))
 
             if "surface" in self.apply_relu.keys():
-                mask = self.apply_relu["level"].bool
-                out["surface"][:, mask] = relu(
-                    torch.clone(out["surface"][:, mask])
-                )             
+                mask = self.apply_relu["surface"].bool()
+                out["surface"][:, mask] = relu(torch.clone(out["surface"][:, mask]))
 
         return out
 

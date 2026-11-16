@@ -520,11 +520,11 @@ class DiffusionModule(BaseLightningModule):
             for j in tqdm(range(val_num_members))
         ]
         denormalize = self.trainer.val_dataloaders.dataset.denormalize
-
+        inv_log = self.trainer.val_dataloaders.dataset.invert_log_transform
         for metric in self.val_metrics:
             metric.update(
-                denormalize(batch["future_states"][:, :val_rollout_iterations]),
-                [denormalize(sample) for sample in samples],
+                inv_log(denormalize(batch["future_states"][:, :val_rollout_iterations])),
+                [inv_log(denormalize(sample)) for sample in samples],
             )
         self.validation_samples[batch_nb] = [samples[0][:, 0], samples[1][:, 0]]
 
@@ -609,9 +609,14 @@ class DiffusionModule(BaseLightningModule):
             )
 
             for metric in self.test_metrics.values():
+                inv_log = dataset.invert_log_transform
+
                 metric.update(
-                    dataset.denormalize(batch["future_states"][:, :rollout_iterations]),
-                    [dataset.denormalize(sample) for sample in samples[:rollout_iterations]],
+                    inv_log(dataset.denormalize(batch["future_states"][:, :rollout_iterations])),
+                    [
+                        inv_log(dataset.denormalize(sample))
+                        for sample in samples[:rollout_iterations]
+                    ],
                 )
 
         if hasattr(self, "zarr_writer") and not (batch_nb + 1) % 2:
