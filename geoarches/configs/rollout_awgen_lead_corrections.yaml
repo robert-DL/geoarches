@@ -1,0 +1,24 @@
+# Cycled rollout (see rollout_awgen_lead_cycled.yaml) that also stores the
+# generative corrections x_n - d_n to
+# evalstore/corrections/<n>-days/member_<i>/residual_<init>.nc
+# for a handful of init dates. n is read from the model's dataloader config.
+modelpaths: ${oc.env:GEOARCHES}/modelstore/awgen-s2s-2x2-doy-depth2-lead3d
+rollout_domain: "aimip_rollout"
+num_members: 4
+
+rollout:
+  _target_: geoarches.inference.rollout.CycledForecast
+  output_path: ${oc.env:GEOARCHES}/data/output/s2s/awgen-s2s-2x2-doy-depth2-lead3d-corrections/rollout
+  residual_path: ${oc.env:GEOARCHES}/evalstore/corrections
+  member_idx: 0
+  scale_input_noise: 1.0
+  num_steps: 25
+  forecast_steps: 42
+  prev_source: shifted
+  intermediate: det
+
+# 12 inits, the 1st of every month of 2015.
+rollout_kwargs:
+  start_datestring: "2015-01-01"
+  end_datestring:  "2015-12-01"
+  freq: "MS"

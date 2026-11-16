@@ -1,0 +1,23 @@
+# Cycled rollout for direct n-day generative models (see
+# geoarches.inference.rollout.CycledForecast): det rollout n x 24h ->
+# generative correction at t+n -> restart from the corrected state.
+# n is read from the model's dataloader config (target_lead_hours / lead_time_hours).
+modelpaths: ${oc.env:GEOARCHES}/modelstore/awgen-s2s-2x2-doy-depth2-lead3d
+rollout_domain: "aimip_rollout"
+num_members: 4
+
+rollout:
+  _target_: geoarches.inference.rollout.CycledForecast
+  output_path: ${oc.env:GEOARCHES}/data/output/s2s/awgen-s2s-2x2-doy-depth2-lead3d-cycled/rollout
+  member_idx: 0
+  scale_input_noise: 1.0
+  num_steps: 25
+  forecast_steps: 42
+  prev_source: shifted  # or raw
+  intermediate: det     # or ramp
+
+rollout_kwargs:
+  start_datestring: "2015-01-01"
+  end_datestring:  "2019-12-31"
+  freq: "1D"
+  days_of_month: [1, 7, 13, 19, 25]
