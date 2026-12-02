@@ -170,7 +170,11 @@ def main():
         print(f"{days}d: {len(inits)} inits, valid years {years}", flush=True)
 
         orog = xr.open_dataset(args.orography)["z"].rename({"lat": "latitude", "lon": "longitude"})
-        orog = on_grid(orog.drop_vars("number", errors="ignore").squeeze(), f).values  # m
+        orog = orog.drop_vars("number", errors="ignore").squeeze()
+        if orog.sizes["latitude"] == f.sizes["latitude"]:
+            orog = on_grid(orog, f).values  # m
+        else:  # e.g. the 1x1 orography on the 2.8125 deg grid (all target points inside)
+            orog = orog.interp(latitude=f.latitude, longitude=f.longitude).values
         era5 = open_years(args.era5, years)
         sp = on_grid(era5["surface_pressure"].sel(time=valid), f).values  # (init, lat, lon) Pa
         lsm = on_grid(era5["land_sea_mask"].isel(time=0), f).values

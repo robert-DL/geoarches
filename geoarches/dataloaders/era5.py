@@ -97,6 +97,11 @@ def _is_aimip_rollout_z0012(x: str) -> bool:
     return any(str(y) in x for y in range(1978, 2025)) and ("0h" in x or "12h" in x)
 
 
+def _is_s2s_eval(x: str) -> bool:
+    # 2019 too: lagged strands of the early-January inits start in late December.
+    return any(str(y) in x for y in range(2019, 2027))
+
+
 # Named functions (rather than lambdas) so that Dataset instances holding a
 # reference to one of these as `self.filename_filter` remain picklable, which
 # is required when DataLoader workers are started with multiprocessing_context="spawn".
@@ -125,6 +130,8 @@ filename_filters = dict(
     aimip_rollout=_is_aimip_rollout,
     aimip_rollout_z00=_is_aimip_rollout_z00,
     aimip_rollout_z0012=_is_aimip_rollout_z0012,
+    # Held-out S2S evaluation rollouts (inits 2020-2025, ERA5 up to 2026-10).
+    s2s_eval=_is_s2s_eval,
 )
 
 # we will deprecate filename_filters and use timestamp bounds instead.
@@ -227,6 +234,11 @@ domain_time_info = {
         start_time="1978-09-30T00:00:00",
         end_time="2024-12-31T18:00:00",
         timedelta=12,
+    ),
+    "s2s_eval": DomainTimeInfo(
+        start_time="2019-01-01T00:00:00",
+        end_time="2026-12-31T18:00:00",
+        timedelta=24,
     ),
 }
 

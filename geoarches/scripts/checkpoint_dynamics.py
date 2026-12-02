@@ -25,7 +25,7 @@ Outputs under <out>/<n>-days/ (file names get a _<tag> suffix with --tag):
                latitudes 25-65 deg N/S (cos weights): power of r, of members and of
                the ensemble mean, and the cross spectra of r with members and with
                the ensemble mean, giving a scale-dependent correlation.
-  fields.nc    truth residual, ensemble-mean and member-0 corrections and the
+  fields.nc    truth residual, ensemble-mean, member-0 and member-1 corrections and the
                ensemble spread per (step, set, init, variable) for maps.
 
 Usage:
@@ -42,6 +42,7 @@ import numpy as np
 import pandas as pd
 import torch
 import xarray as xr
+from omegaconf import OmegaConf
 
 from geoarches.lightning_modules.base_module import load_module
 from geoarches.main_hydra import collate_fn
@@ -115,14 +116,22 @@ def main():
     parser.add_argument(
         "--tag", default="", help="Suffix for the output files, to run date chunks in parallel."
     )
+    parser.add_argument(
+        "--set-names",
+        nargs=2,
+        default=["train", "val"],
+        help="Labels of the --train-dates and --val-dates sets in the outputs.",
+    )
     parser.add_argument("--members", type=int, default=8)
     parser.add_argument("--chunk", type=int, default=4, help="Members sampled per forward batch.")
     parser.add_argument(
         "--num-steps", type=int, default=None, help="Sampling steps (default: the model's config)."
     )
+    parser.add_argument("--shift", default=None, type=float, help="Shift of the noise schedule")
     parser.add_argument(
         "--domain", default="aimip_trainval", help="Dataset domain covering all dates."
     )
+
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
@@ -131,9 +140,20 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     first = f"checkpoint_global_step={args.steps[0]}.ckpt"
     module, cfg = load_module(args.model, return_config=True, ckpt_fname=first)
+    if args.shift is not None:
+        # register_to_config, not a new FlowMatchEulerDiscreteScheduler(shift=...): the
+        # constructor would also shift sigma_min (last sigma 0.035 instead of 0.006 at shift 6).
+        module.inference_scheduler.register_to_config(shift=args.shift)
+    sched = module.inference_scheduler
+    sched.set_timesteps(args.num_steps or module.cfg.inference.num_steps)
+    print(f"shift {sched.config.shift}, sigmas {np.round(sched.sigmas.numpy(), 4).tolist()}")
     device = module.device
     # Keep pred_path: the analysis uses the same stored det predictions as training.
-    dataset = hydra.utils.instantiate(cfg.dataloader.dataset, cfg.stats, domain=args.domain)
+    # Drop the training filename_filter (e.g. fine-tuning configs keep only 2014-15) so
+    # any date in --domain can be analysed; filename_filter=False accepts all files.
+    ds_cfg = OmegaConf.to_container(cfg.dataloader.dataset, resolve=True)
+    ds_cfg.pop("filename_filter", None)
+    dataset = hydra.utils.instantiate(ds_cfg, cfg.stats, domain=args.domain, filename_filter=False)
     target_hours = int(
         cfg.dataloader.dataset.get("target_lead_hours") or cfg.dataloader.dataset.lead_time_hours
     )
@@ -142,7 +162,8 @@ def main():
     phys = lambda td: dataset.invert_log_transform(dataset.denormalize(td))
 
     # Load batches once, with the state valid at the init date.
-    dates = [("train", d) for d in args.train_dates] + [("val", d) for d in args.val_dates]
+    tr_name, va_name = args.set_names
+    dates = [(tr_name, d) for d in args.train_dates] + [(va_name, d) for d in args.val_dates]
     batches = []
     for split, d in dates:
         nptime = np.datetime64(pd.Timestamp(d), "ns")
@@ -228,7 +249,7 @@ def main():
                     1
                 ).mean(0)
                 acc["cross_ensmean"] = acc["cross_ensmean"] + (wb * (np.conj(R) * GM).real).sum(0)
-                fields.append(((step, split, d, k), r, gm, g[0], np.sqrt(g.var(0, ddof=1))))
+                fields.append(((step, split, d, k), r, gm, g[0], g[1], np.sqrt(g.var(0, ddof=1))))
             print(f"step {step} {split} {d}: {time.time() - t0:.1f}s", flush=True)
         for (split, k), acc in spec.items():
             for kk in range(KMAX + 1):
@@ -251,17 +272,13 @@ def main():
     shape = (len(steps), len(inits), len(idx), *batches[0][4]["Z500"].shape)
     arrays = {
         name: np.full(shape, np.nan, np.float32)
-        for name in ("truth", "ensmean", "member0", "spread")
+        for name in ("truth", "ensmean", "member0", "member1", "spread")
     }
     keys = list(idx)
-    for (step, split, d, k), r, gm, g0, sp in fields:
+    for (step, split, d, k), *vals in fields:
         i = (steps.index(step), inits.index(d), keys.index(k))
-        arrays["truth"][i], arrays["ensmean"][i], arrays["member0"][i], arrays["spread"][i] = (
-            r,
-            gm,
-            g0,
-            sp,
-        )
+        for name, v in zip(("truth", "ensmean", "member0", "member1", "spread"), vals):
+            arrays[name][i] = v
     # Era5Dataset.convert_to_tensordict rolls longitude by half the grid ("focus on
     # Europe"), so tensor column j is at j * 360 / n - 180 degrees east.
     lon = np.arange(shape[-1]) * 360.0 / shape[-1] - 180.0

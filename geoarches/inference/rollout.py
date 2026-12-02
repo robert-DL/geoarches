@@ -23,6 +23,15 @@ from geoarches.main_hydra import collate_fn
 from geoarches.utils.tensordict_utils import tensordict_apply
 
 
+def _to_netcdf_atomic(xrdataset, path):
+    """Writes under <path>.tmp and renames, so a file at `path` is always complete
+    (e.g. for a process that regrids and deletes finished outputs while the rollout runs,
+    or a rerun that skips existing ones)."""
+    tmp = path + ".tmp"
+    xrdataset.to_netcdf(tmp)
+    os.replace(tmp, path)
+
+
 class Rollout:
     """
     This class is the base class to produce rollouts with the
@@ -277,7 +286,7 @@ class Forecast(Rollout):
         )
 
         init_datestring = pd.to_datetime(init_timestamp, unit="s").strftime("%Y-%m-%dT%H")
-        xrdataset.to_netcdf(self.output_path + f"/output_{init_datestring}.nc")
+        _to_netcdf_atomic(xrdataset, self.output_path + f"/output_{init_datestring}.nc")
 
     @torch.no_grad()
     def rollout(
@@ -495,7 +504,9 @@ class CycledForecast(Forecast):
         )
 
         init_datestring = pd.to_datetime(init_timestamp, unit="s").strftime("%Y-%m-%dT%H")
-        xrdataset.to_netcdf(os.path.join(self.residual_path, f"residual_{init_datestring}.nc"))
+        _to_netcdf_atomic(
+            xrdataset, os.path.join(self.residual_path, f"residual_{init_datestring}.nc")
+        )
 
 
 class LaggedForecast(CycledForecast):
@@ -650,6 +661,18 @@ def _setup(cfg, modelpath, device="auto"):
     module, mod_cfg = load_module(
         modelpath, device=device, return_config=True, ckpt_fname=cfg.get("ckpt_fname")
     )
+    # Optional cfg.sampler_shift: shift s of the inference sigma grid of a diffusion model
+    # (diffusers FlowMatchEulerDiscreteScheduler: logit sigma -> logit sigma + ln s, i.e.
+    # more Euler steps at high noise). Set via register_to_config, not a new scheduler, so
+    # sigma_min is not shifted as well; the training noise_scheduler is untouched.
+    shift = cfg.get("sampler_shift")
+    if shift is not None and hasattr(module, "inference_scheduler"):
+        module.inference_scheduler.register_to_config(shift=float(shift))
+        sched = module.inference_scheduler
+        sched.set_timesteps(cfg.rollout.get("num_steps") or module.cfg.inference.num_steps)
+        print(
+            f"sampler shift {sched.config.shift}: sigmas {np.round(sched.sigmas.numpy(), 4).tolist()}"
+        )
 
     # Generative models are trained on precomputed deterministic predictions
     # (pred_path), but those only exist for the training period and are never
